@@ -387,12 +387,19 @@ public actor CoherePipeline {
         /// once per window for the v5 decoder (#1237); `nil` for the other
         /// variants, which project them inside every decoder step.
         public let crossKV: MLModel?
+        /// The functions of `cohere_encoder_v3_ladder`, shortest first; empty
+        /// without one. A window whose mel fits one runs the shortest that
+        /// fits, and its outputs are zero-padded to the full encoder's shapes,
+        /// so `cohere_cross_kv`, the decoder and the word timestamp heads see
+        /// the usual inputs (the padding is masked).
+        public let encoderLadder: [EncoderLadderFunction]
 
         public init(
             encoder: MLModel, decoder: MLModel, vocabulary: [Int: String], decoderVariant: DecoderVariant,
             cacheLength: Int, cacheDataType: MLMultiArrayDataType, encoderComputeUnits: MLComputeUnits,
             decoderComputeUnits: MLComputeUnits, model: CohereAsrConfig.Model, numDecoderLayers: Int,
-            numKVHeads: Int, headDim: Int, alignment: AlignmentModels? = nil, crossKV: MLModel? = nil
+            numKVHeads: Int, headDim: Int, alignment: AlignmentModels? = nil, crossKV: MLModel? = nil,
+            encoderLadder: [EncoderLadderFunction] = []
         ) {
             self.encoder = encoder
             self.decoder = decoder
@@ -408,6 +415,7 @@ public actor CoherePipeline {
             self.headDim = headDim
             self.alignment = alignment
             self.crossKV = crossKV
+            self.encoderLadder = encoderLadder.sorted { $0.melFrames < $1.melFrames }
         }
     }
 
@@ -537,6 +545,10 @@ public actor CoherePipeline {
     /// the plain `cohere_encoder.mlmodelc` loads and results have no timings.
     /// The heads are FP32 and load with `alignmentComputeUnits` (default
     /// `.cpuAndGPU`; they take ~17 ms per 35 s window on an M5 Pro).
+    ///
+    /// When `encoderDir` also holds `cohere_encoder_v3_ladder.mlmodelc` and the
+    /// system is macOS 15 / iOS 18 or later, its functions load too; see
+    /// `LoadedModels.encoderLadder`.
     public static func loadModels(
         encoderDir: URL,
         decoderDir: URL,
@@ -707,6 +719,14 @@ public actor CoherePipeline {
                 head: head, tokenizer: tokenizer, vocabSize: vocabSize, computeUnits: alignmentComputeUnits)
         }
 
+        let ladderURL = encoderDir.appendingPathComponent(ModelNames.CohereTranscribe.encoderV3LadderCompiledFile)
+        var encoderLadder: [EncoderLadderFunction] = []
+        if fm.fileExists(atPath: ladderURL.path) {
+            encoderLadder = await loadEncoderLadder(
+                at: ladderURL, computeUnits: units.encoder, fullEncoder: encoder,
+                needsAlignmentOutputs: alignment != nil)
+        }
+
         return LoadedModels(
             encoder: encoder,
             decoder: decoder,
@@ -721,7 +741,69 @@ public actor CoherePipeline {
             numKVHeads: layout.kvHeads,
             headDim: layout.headDim,
             alignment: alignment,
-            crossKV: crossKV)
+            crossKV: crossKV,
+            encoderLadder: encoderLadder)
+    }
+
+    /// Load every `enc_<ms>ms` function of the multifunction encoder at `url`
+    /// (the naming Phonon-2's ladder uses, #1019). A function is kept only if
+    /// it is shorter than the full encoder and has the outputs the loaded
+    /// pipeline reads, so a mismatched file costs speed, never correctness.
+    /// Empty before macOS 15 / iOS 18, which multifunction models need.
+    static func loadEncoderLadder(
+        at url: URL, computeUnits: MLComputeUnits, fullEncoder: MLModel, needsAlignmentOutputs: Bool
+    ) async -> [EncoderLadderFunction] {
+        guard #available(macOS 15.0, iOS 18.0, tvOS 18.0, *) else {
+            pipelineLogger.info("\(url.lastPathComponent) needs macOS 15 / iOS 18; using the 35 s encoder only.")
+            return []
+        }
+        let names: [String]
+        do {
+            names = try await MLModelAsset(url: url).functionNames
+        } catch {
+            pipelineLogger.warning("\(url.lastPathComponent): \(error.localizedDescription)")
+            return []
+        }
+        let fullMelFrames = melFrames(of: fullEncoder) ?? 3_500
+        var outputs = ["hidden_states"]
+        if needsAlignmentOutputs { outputs += ["word_timestamp_states", "word_boundary_states"] }
+        var ladder: [EncoderLadderFunction] = []
+        for name in names {
+            guard let seconds = EncoderLadderFunction.seconds(fromFunctionName: name) else { continue }
+            let config = MLModelConfiguration()
+            config.computeUnits = computeUnits
+            config.functionName = name
+            let start = CFAbsoluteTimeGetCurrent()
+            do {
+                let model = try await MLModel.load(contentsOf: url, configuration: config)
+                let described = model.modelDescription.outputDescriptionsByName
+                guard let frames = melFrames(of: model), frames < fullMelFrames,
+                    outputs.allSatisfy({ described[$0] != nil })
+                else {
+                    pipelineLogger.warning("Encoder function \(name) skipped: wrong length or missing outputs")
+                    continue
+                }
+                ladder.append(EncoderLadderFunction(seconds: seconds, melFrames: frames, model: model))
+                pipelineLogger.info(
+                    "Loaded encoder function \(name) (\(frames) mel frames) in "
+                        + String(format: "%.2f s", CFAbsoluteTimeGetCurrent() - start))
+            } catch {
+                pipelineLogger.warning("Encoder function \(name) failed to load: \(error.localizedDescription)")
+            }
+        }
+        return ladder.sorted { $0.melFrames < $1.melFrames }
+    }
+
+    /// The shortest ladder function that holds `validFrames` mel frames, as an index into
+    /// `ladderFrames` (ascending), or nil when only the full encoder does.
+    static func ladderIndex(forFrames validFrames: Int, ladderFrames: [Int]) -> Int? {
+        ladderFrames.firstIndex { $0 >= validFrames }
+    }
+
+    /// Frames of an encoder's `input_features` (`[1, 128, frames]`).
+    static func melFrames(of encoder: MLModel) -> Int? {
+        encoder.modelDescription.inputDescriptionsByName["input_features"]?.multiArrayConstraint?.shape.last?
+            .intValue
     }
 
     /// The v5 decoder's per-layer cross-attention inputs, `cohere_cross_kv`'s outputs:
@@ -1060,10 +1142,13 @@ public actor CoherePipeline {
     ) async throws -> WindowOutput {
         let total0 = CFAbsoluteTimeGetCurrent()
 
-        // 1) Mel spectrogram + pad to 3500
+        // 1) Mel spectrogram + pad to 3500, or to the shortest ladder function that holds it
         let melOut = CohereMelSpectrogram(config: melConfig).compute(audio: audio)
+        let ladderFunction = ladderIndex(
+            forFrames: melOut.validFrames, ladderFrames: models.encoderLadder.map(\.melFrames)
+        ).map { models.encoderLadder[$0] }
         let (paddedMel, featureLength) = CohereMelSpectrogram.padOrTruncate(
-            mel: melOut.mel, validFrames: melOut.validFrames, fixedFrames: 3_500)
+            mel: melOut.mel, validFrames: melOut.validFrames, fixedFrames: ladderFunction?.melFrames ?? 3_500)
         guard featureLength > 0 else {
             throw CohereAsrError.invalidInput("Audio too short to extract mel features")
         }
@@ -1071,8 +1156,9 @@ public actor CoherePipeline {
         // 2) Encoder
         let enc0 = CFAbsoluteTimeGetCurrent()
         let encoded = try await runEncoder(
-            paddedMel: paddedMel, featureLength: featureLength, encoder: models.encoder,
-            model: models.model, keepAlignmentInputs: models.alignment != nil)
+            paddedMel: paddedMel, featureLength: featureLength, encoder: ladderFunction?.model ?? models.encoder,
+            model: models.model, keepAlignmentInputs: models.alignment != nil,
+            padOutputsTo: ladderFunction == nil ? nil : models.encoder)
         let encoderHidden = encoded.hidden
         let encoderValid = encoded.encoderValidFrames
         let encoderSecs = CFAbsoluteTimeGetCurrent() - enc0
@@ -1741,30 +1827,76 @@ public actor CoherePipeline {
 
     private static func runEncoder(
         paddedMel: [[Float]], featureLength: Int, encoder: MLModel, model: CohereAsrConfig.Model,
-        keepAlignmentInputs: Bool = false
+        keepAlignmentInputs: Bool = false, padOutputsTo fullEncoder: MLModel? = nil
     ) async throws -> EncoderOutput {
         // One pool per window around the input wrappers as well (#1245).
         try autoreleasepool {
             try encodeWindow(
                 paddedMel: paddedMel, featureLength: featureLength, encoder: encoder, model: model,
-                keepAlignmentInputs: keepAlignmentInputs)
+                keepAlignmentInputs: keepAlignmentInputs, padOutputsTo: fullEncoder)
         }
+    }
+
+    /// `paddedMel` as a `[1, 128, frames]` input, zero past its own length
+    /// (the padding `padOrTruncate` uses).
+    static func melArray(_ paddedMel: [[Float]], frames: Int) throws -> MLMultiArray {
+        let nMels = CohereAsrConfig.numMelBins
+        let mel = try MLMultiArray(
+            shape: [1, NSNumber(value: nMels), NSNumber(value: frames)], dataType: .float32)
+        let melPtr = mel.dataPointer.bindMemory(to: Float.self, capacity: nMels * frames)
+        melPtr.initialize(repeating: 0, count: nMels * frames)
+        for m in 0..<nMels {
+            let row = paddedMel[m]
+            for f in 0..<min(frames, row.count) { melPtr[m * frames + f] = row[f] }
+        }
+        return mel
+    }
+
+    /// `array` `[1, T, D]` (Float16 or Float32, rows possibly padded) copied
+    /// into a zeroed, packed `[1, rows, D]` of the same type, rows >= T. A
+    /// ladder function's outputs padded to the full encoder's frame count:
+    /// the extra rows lie past the valid frames, which every consumer masks.
+    static func padRows(_ array: MLMultiArray, to rows: Int) throws -> MLMultiArray {
+        guard array.shape.count == 3, array.shape[0].intValue == 1 else {
+            throw CohereAsrError.encodingFailed("Expected a [1, T, D] encoder output, got \(array.shape)")
+        }
+        let t = array.shape[1].intValue
+        let d = array.shape[2].intValue
+        guard rows > t else { return array }
+        let element: Int
+        switch array.dataType {
+        case .float16: element = 2
+        case .float32: element = 4
+        default: throw CohereAsrError.encodingFailed("Unexpected encoder output type \(array.dataType.rawValue)")
+        }
+        guard array.strides[2].intValue == 1 else {
+            throw CohereAsrError.encodingFailed("Encoder output rows are not contiguous (strides \(array.strides))")
+        }
+        let out = try MLMultiArray(shape: [1, NSNumber(value: rows), NSNumber(value: d)], dataType: array.dataType)
+        memset(out.dataPointer, 0, rows * d * element)
+        let rowStride = array.strides[1].intValue
+        array.withUnsafeBytes { source in
+            guard let base = source.baseAddress else { return }
+            for r in 0..<t {
+                memcpy(out.dataPointer + r * d * element, base + r * rowStride * element, d * element)
+            }
+        }
+        return out
+    }
+
+    /// Frames (axis 1) of a full encoder output, e.g. 438 for `hidden_states`.
+    private static func outputRows(_ encoder: MLModel, _ name: String) throws -> Int {
+        guard let shape = encoder.modelDescription.outputDescriptionsByName[name]?.multiArrayConstraint?.shape,
+            shape.count == 3
+        else { throw CohereAsrError.encodingFailed("Encoder declares no [1, frames, dim] '\(name)' output") }
+        return shape[1].intValue
     }
 
     private static func encodeWindow(
         paddedMel: [[Float]], featureLength: Int, encoder: MLModel, model: CohereAsrConfig.Model,
-        keepAlignmentInputs: Bool
+        keepAlignmentInputs: Bool, padOutputsTo fullEncoder: MLModel? = nil
     ) throws -> EncoderOutput {
-        let nMels = CohereAsrConfig.numMelBins
-        let nFrames = 3_500
-
-        let mel = try MLMultiArray(
-            shape: [1, NSNumber(value: nMels), NSNumber(value: nFrames)], dataType: .float32)
-        let melPtr = mel.dataPointer.bindMemory(to: Float.self, capacity: nMels * nFrames)
-        for m in 0..<nMels {
-            let row = paddedMel[m]
-            for f in 0..<nFrames { melPtr[m * nFrames + f] = row[f] }
-        }
+        let mel = try melArray(paddedMel, frames: paddedMel.first?.count ?? 3_500)
 
         let featLen = try MLMultiArray(shape: [1], dataType: .int32)
         featLen[0] = NSNumber(value: featureLength)
@@ -1786,6 +1918,19 @@ public actor CoherePipeline {
                 let wb = out.featureValue(for: "word_boundary_states")?.multiArrayValue
             {
                 alignmentInputs = AlignmentInputs(wordTimestampStates: ts, wordBoundaryStates: wb, mel: mel)
+            }
+            // A ladder function: give the cross-K/V model, the decoder and the
+            // word timestamp heads the full encoder's shapes.
+            if let fullEncoder {
+                if let inputs = alignmentInputs {
+                    alignmentInputs = AlignmentInputs(
+                        wordTimestampStates: try padRows(
+                            inputs.wordTimestampStates, to: outputRows(fullEncoder, "word_timestamp_states")),
+                        wordBoundaryStates: try padRows(
+                            inputs.wordBoundaryStates, to: outputRows(fullEncoder, "word_boundary_states")),
+                        mel: try melArray(paddedMel, frames: melFrames(of: fullEncoder) ?? 3_500))
+                }
+                return (try padRows(hidden, to: outputRows(fullEncoder, "hidden_states")), alignmentInputs)
             }
             return (hidden, alignmentInputs)
         }

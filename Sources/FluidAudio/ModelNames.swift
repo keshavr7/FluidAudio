@@ -1905,6 +1905,11 @@ public enum ModelNames {
         /// macOS 15.6) and made the earlier exports decode garbage there
         /// (#1242). Same outputs, same weights.
         public static let encoderV3 = "cohere_encoder_v3"
+        /// Optional: `cohere_encoder_v3` at shorter fixed lengths, one
+        /// multifunction model whose `enc_<ms>ms` functions share one copy of
+        /// the weights (macOS 15 / iOS 18). A window runs the shortest that
+        /// holds it instead of the 35 s encoder.
+        public static let encoderV3Ladder = "cohere_encoder_v3_ladder"
         public static let decoderCacheExternal = "cohere_decoder_cache_external"
         public static let decoderCacheExternalV2 = "cohere_decoder_cache_external_v2"
         public static let decoderCacheExternalV3 = "cohere_decoder_cache_external_v3"
@@ -1931,6 +1936,7 @@ public enum ModelNames {
         public static let encoderCompiledFile = encoder + ".mlmodelc"
         public static let encoderV2CompiledFile = encoderV2 + ".mlmodelc"
         public static let encoderV3CompiledFile = encoderV3 + ".mlmodelc"
+        public static let encoderV3LadderCompiledFile = encoderV3Ladder + ".mlmodelc"
         public static let decoderCacheExternalCompiledFile = decoderCacheExternal + ".mlmodelc"
         public static let decoderCacheExternalV2CompiledFile = decoderCacheExternalV2 + ".mlmodelc"
         public static let decoderCacheExternalV3CompiledFile = decoderCacheExternalV3 + ".mlmodelc"
