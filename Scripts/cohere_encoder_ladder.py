@@ -3,9 +3,11 @@
     python -I Scripts/cohere_encoder_ladder.py <cohere_encoder_v3.mlpackage> <out dir> [<mel frames> ...]
 
 Writes <out dir>/cohere_encoder_v3_ladder.mlpackage and compiles it to <out dir>/cohere_encoder_v3_ladder.mlmodelc: one
-multifunction model with a function `enc_<ms>ms` per length (default 512, 1024 and 2048 mel frames, i.e. 5.12, 10.24
-and 20.48 s), all sharing one copy of the weights. Put the .mlmodelc next to `cohere_encoder_v3.mlmodelc`;
-`CoherePipeline.loadModels` loads it on macOS 15 / iOS 18 and runs each window on the shortest function that holds it.
+multifunction model with a function `enc_<ms>ms` per length, sharing one copy of the weights. The lengths are 5.12,
+10.24, 20.48 and 35 s by default (512, 1024, 2048 and 3500 mel frames); the mel frame arguments replace the shorter
+ones. `enc_35000ms` is the published program unchanged and the default function, so the file replaces
+`cohere_encoder_v3.mlmodelc` on macOS 15 / iOS 18 or later. `CoherePipeline.loadModels` runs each window on the shortest
+function that holds it.
 
 Each function is the published program (FluidInference/cohere-transcribe-2.0-nano-coreml, q8 or f16
 `cohere_encoder_v3.mlpackage`) with only the time axis changed, since the conversion code is not public:
@@ -146,10 +148,13 @@ def main() -> int:
         names = []
         for f in frames:
             single = respecialize(src, Path(tmp), f)
-            name = f"enc_{f * 10}ms"  # 10 ms per mel frame; integers only (Phonon-2's ladder naming, #1019)
+            name = f"enc_{f * 10}ms"  # 10 ms per mel frame; integers only
             descriptor.add_function(str(single), src_function_name="main", target_function_name=name)
             names.append(name)
-        descriptor.default_function_name = names[-1]
+        # 35 s: the published program unchanged, and the default function.
+        descriptor.add_function(str(src), src_function_name="main", target_function_name="enc_35000ms")
+        names.append("enc_35000ms")
+        descriptor.default_function_name = "enc_35000ms"
         shutil.rmtree(package, ignore_errors=True)
         ct.utils.save_multifunction(descriptor, str(package))
     print(f"wrote {package}: functions {names}", flush=True)

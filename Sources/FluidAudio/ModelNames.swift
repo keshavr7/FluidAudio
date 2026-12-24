@@ -1905,10 +1905,11 @@ public enum ModelNames {
         /// macOS 15.6) and made the earlier exports decode garbage there
         /// (#1242). Same outputs, same weights.
         public static let encoderV3 = "cohere_encoder_v3"
-        /// Optional: `cohere_encoder_v3` at shorter fixed lengths, one
-        /// multifunction model whose `enc_<ms>ms` functions share one copy of
-        /// the weights (macOS 15 / iOS 18). A window runs the shortest that
-        /// holds it instead of the 35 s encoder.
+        /// `cohere_encoder_v3` as one multifunction model (macOS 15 / iOS 18 or later)
+        /// with a function per length, `enc_5120ms`, `enc_10240ms`,
+        /// `enc_20480ms` and `enc_35000ms`, sharing one copy of the weights.
+        /// `enc_35000ms` is the default function, so the file replaces
+        /// `cohere_encoder_v3`. A window runs the shortest function that holds it.
         public static let encoderV3Ladder = "cohere_encoder_v3_ladder"
         public static let decoderCacheExternal = "cohere_decoder_cache_external"
         public static let decoderCacheExternalV2 = "cohere_decoder_cache_external_v2"
@@ -1973,6 +1974,20 @@ public enum ModelNames {
             requiredModelsWithWordTimestamps
             .subtracting([decoderCacheExternalV5CompiledFile])
             .union([decoderCacheExternalV5Int8CompiledFile])
+
+        /// `requiredModelsNanoWithWordTimestamps` with the encoder ladder in
+        /// place of `cohere_encoder_v3`: what Nano downloads where
+        /// `encoderLadderSupported`.
+        public static let requiredModelsNanoLadderWithWordTimestamps: Set<String> =
+            requiredModelsNanoWithWordTimestamps
+            .subtracting([encoderV3CompiledFile])
+            .union([encoderV3LadderCompiledFile])
+
+        /// Multifunction models, and so `encoderV3Ladder`, need macOS 15 / iOS 18 or later.
+        public static var encoderLadderSupported: Bool {
+            if #available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *) { return true }
+            return false
+        }
 
         /// 108-slot static v2 decoder set (pre-v3).
         public static let requiredModelsV2: Set<String> = [
@@ -2275,11 +2290,15 @@ public enum ModelNames {
         case .cohereTranscribe2NanoCoreml, .cohereTranscribe2Coreml:
             // The 2.0 repos publish the static decoders only; there is no
             // v1/v2 variant to select. Nano's q8 folder also has the INT8 v5
-            // decoder (#1237).
+            // decoder (#1237), and on macOS 15 / iOS 18 or later the encoder ladder in
+            // place of cohere_encoder_v3.
+            let nano =
+                ModelNames.CohereTranscribe.encoderLadderSupported
+                ? ModelNames.CohereTranscribe.requiredModelsNanoLadderWithWordTimestamps
+                : ModelNames.CohereTranscribe.requiredModelsNanoWithWordTimestamps
             let withWordTimestamps =
                 repo == .cohereTranscribe2NanoCoreml
-                ? ModelNames.CohereTranscribe.requiredModelsNanoWithWordTimestamps
-                : ModelNames.CohereTranscribe.requiredModelsWithWordTimestamps
+                ? nano : ModelNames.CohereTranscribe.requiredModelsWithWordTimestamps
             // "base" skips only the word timestamp head and its tokenizer, so it
             // gets the same encoder and decoder as the default set (#1272).
             guard variant == "base" else { return withWordTimestamps }

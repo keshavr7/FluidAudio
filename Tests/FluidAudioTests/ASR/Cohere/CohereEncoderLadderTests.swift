@@ -8,7 +8,10 @@ import XCTest
 /// outputs zero-padded to the full encoder's shapes (`padRows`), and the word
 /// timestamp heads get the window's mel zero-padded to 3,500 frames
 /// (`melArray`), the same padding `padOrTruncate` gives the full encoder. A
-/// window runs the shortest function that holds it (`ladderIndex`).
+/// window runs the shortest function that holds it (`ladderIndex`). The
+/// ladder file's 35 s function is the encoder itself, so only the shorter
+/// ones load as rungs (`shorterFunctionNames`), and on macOS 15 / iOS 18 or later
+/// Nano downloads the ladder file instead of `cohere_encoder_v3`.
 final class CohereEncoderLadderTests: XCTestCase {
 
     /// Exact in Float16 (integers in [-1024, 1023]).
@@ -105,5 +108,32 @@ final class CohereEncoderLadderTests: XCTestCase {
         XCTAssertNil(CoherePipeline.ladderIndex(forFrames: 2_049, ladderFrames: ladder))
         XCTAssertNil(CoherePipeline.ladderIndex(forFrames: 3_500, ladderFrames: ladder))
         XCTAssertNil(CoherePipeline.ladderIndex(forFrames: 1, ladderFrames: []))
+    }
+
+    func testOnlyFunctionsShorterThanTheEncoderLoadAsRungs() {
+        let names = ["enc_35000ms", "enc_5120ms", "main", "enc_20480ms", "enc_10240ms", "enc_40000ms"]
+        XCTAssertEqual(
+            CoherePipeline.shorterFunctionNames(names, fullMelFrames: 3_500),
+            ["enc_5120ms", "enc_20480ms", "enc_10240ms"])
+        XCTAssertEqual(CoherePipeline.shorterFunctionNames(names, fullMelFrames: 1_024), ["enc_5120ms"])
+        XCTAssertEqual(CoherePipeline.shorterFunctionNames(["enc_35000ms"], fullMelFrames: 3_500), [])
+    }
+
+    func testNanoDownloadsTheLadderInPlaceOfTheEncoderWhereItLoads() {
+        let ladderSet = ModelNames.CohereTranscribe.requiredModelsNanoLadderWithWordTimestamps
+        XCTAssertEqual(
+            ladderSet,
+            [
+                "cohere_encoder_v3_ladder.mlmodelc", "cohere_decoder_cache_external_v5_int8.mlmodelc",
+                "cohere_cross_kv.mlmodelc", "vocab.json", "cohere_alignment_head.mlmodelc", "alignment_tokenizer.json",
+            ])
+        let expected =
+            ModelNames.CohereTranscribe.encoderLadderSupported
+            ? ladderSet : ModelNames.CohereTranscribe.requiredModelsNanoWithWordTimestamps
+        XCTAssertEqual(ModelNames.getRequiredModelNames(for: .cohereTranscribe2NanoCoreml, variant: nil), expected)
+        // Cohere Transcribe 2.0 (not Nano) has no ladder file.
+        XCTAssertFalse(
+            ModelNames.getRequiredModelNames(for: .cohereTranscribe2Coreml, variant: nil)
+                .contains("cohere_encoder_v3_ladder.mlmodelc"))
     }
 }

@@ -387,9 +387,9 @@ public actor CoherePipeline {
         /// once per window for the v5 decoder (#1237); `nil` for the other
         /// variants, which project them inside every decoder step.
         public let crossKV: MLModel?
-        /// The functions of `cohere_encoder_v3_ladder`, shortest first; empty
-        /// without one. A window whose mel fits one runs the shortest that
-        /// fits, and its outputs are zero-padded to the full encoder's shapes,
+        /// The functions of `cohere_encoder_v3_ladder` shorter than `encoder`,
+        /// shortest first; empty without one. A window whose mel fits one runs
+        /// the shortest that fits, and its outputs are zero-padded to the full encoder's shapes,
         /// so `cohere_cross_kv`, the decoder and the word timestamp heads see
         /// the usual inputs (the padding is masked).
         public let encoderLadder: [EncoderLadderFunction]
@@ -546,9 +546,10 @@ public actor CoherePipeline {
     /// The heads are FP32 and load with `alignmentComputeUnits` (default
     /// `.cpuAndGPU`; they take ~17 ms per 35 s window on an M5 Pro).
     ///
-    /// When `encoderDir` also holds `cohere_encoder_v3_ladder.mlmodelc` and the
-    /// system is macOS 15 / iOS 18 or later, its functions load too; see
-    /// `LoadedModels.encoderLadder`.
+    /// When `encoderDir` holds `cohere_encoder_v3_ladder.mlmodelc` and the
+    /// system is macOS 15 / iOS 18 or later, it replaces
+    /// `cohere_encoder_v3.mlmodelc`: its 35 s function is the encoder, and the
+    /// shorter ones load as `LoadedModels.encoderLadder`.
     public static func loadModels(
         encoderDir: URL,
         decoderDir: URL,
@@ -572,11 +573,16 @@ public actor CoherePipeline {
         let encoderV1URL = encoderDir.appendingPathComponent(ModelNames.CohereTranscribe.encoderCompiledFile)
         let encoderV2URL = encoderDir.appendingPathComponent(ModelNames.CohereTranscribe.encoderV2CompiledFile)
         let encoderV3URL = encoderDir.appendingPathComponent(ModelNames.CohereTranscribe.encoderV3CompiledFile)
+        // On macOS 15 / iOS 18 or later the encoder ladder replaces cohere_encoder_v3: its 35 s function is the
+        // same program.
+        let ladderURL = encoderDir.appendingPathComponent(ModelNames.CohereTranscribe.encoderV3LadderCompiledFile)
+        let useLadderFile = ModelNames.CohereTranscribe.encoderLadderSupported && fm.fileExists(atPath: ladderURL.path)
         let headURL = encoderDir.appendingPathComponent(ModelNames.CohereTranscribe.alignmentHeadCompiledFile)
         let alignmentTokenizerURL = vocabDir.appendingPathComponent(ModelNames.CohereTranscribe.alignmentTokenizer)
-        // Newest encoder export present: v3 (`x * x` squares, #1242) over v2 (alignment
-        // states) over the original. Only v2 and v3 carry the alignment states.
-        let alignmentEncoderURL = [encoderV3URL, encoderV2URL].first { fm.fileExists(atPath: $0.path) }
+        // Newest encoder export present: the v3 ladder, then v3 (`x * x` squares, #1242), then v2
+        // (alignment states), then the original. Only v2 and v3 carry the alignment states.
+        let alignmentEncoderURL =
+            useLadderFile ? ladderURL : [encoderV3URL, encoderV2URL].first { fm.fileExists(atPath: $0.path) }
         let wantAlignment = wordTimestamps && model.supportsWordTimestamps
         let haveAlignment =
             wantAlignment && alignmentEncoderURL != nil && fm.fileExists(atPath: headURL.path)
@@ -588,9 +594,11 @@ public actor CoherePipeline {
                     + "\(ModelNames.CohereTranscribe.alignmentTokenizer) missing next to the encoder / vocab.")
         }
         // The v2 / v3 encoders decode identically to the original, so the newest file present wins.
-        let encoderURL =
-            [encoderV3URL, encoderV2URL, encoderV1URL].first { fm.fileExists(atPath: $0.path) } ?? encoderV1URL
-        if model.supportsWordTimestamps,
+        var encoderURL =
+            useLadderFile
+            ? ladderURL
+            : [encoderV3URL, encoderV2URL, encoderV1URL].first { fm.fileExists(atPath: $0.path) } ?? encoderV1URL
+        if model.supportsWordTimestamps, !useLadderFile,
             fm.fileExists(atPath: encoderV1URL.path) || fm.fileExists(atPath: encoderV2URL.path),
             !fm.fileExists(atPath: encoderV3URL.path)
         {
@@ -647,7 +655,25 @@ public actor CoherePipeline {
 
         pipelineLogger.info(
             "Loading encoder from \(encoderURL.path) (\(describe(units.encoder)))")
-        let encoder = try await MLModel.load(contentsOf: encoderURL, configuration: encoderConfig)
+        var encoder: MLModel
+        do {
+            encoder = try await MLModel.load(contentsOf: encoderURL, configuration: encoderConfig)
+            // The ladder's default function must be the 35 s encoder.
+            if useLadderFile, melFrames(of: encoder) != 3_500 {
+                throw CohereAsrError.modelNotFound(
+                    "\(ladderURL.lastPathComponent) has no 35 s default function; re-download the model files.")
+            }
+        } catch {
+            // If the ladder file can't be the encoder, use cohere_encoder_v3 when it's there.
+            guard useLadderFile, !(error is CancellationError), fm.fileExists(atPath: encoderV3URL.path) else {
+                throw error
+            }
+            pipelineLogger.warning(
+                "\(ladderURL.lastPathComponent) can't be the encoder (\(error.localizedDescription)); loading "
+                    + "\(ModelNames.CohereTranscribe.encoderV3CompiledFile).")
+            encoderURL = encoderV3URL
+            encoder = try await MLModel.load(contentsOf: encoderURL, configuration: encoderConfig)
+        }
         pipelineLogger.info(
             "Loading decoder from \(decoderURL.path) (\(describe(units.decoder)))")
         let decoder = try await MLModel.load(contentsOf: decoderURL, configuration: decoderConfig)
@@ -719,7 +745,6 @@ public actor CoherePipeline {
                 head: head, tokenizer: tokenizer, vocabSize: vocabSize, computeUnits: alignmentComputeUnits)
         }
 
-        let ladderURL = encoderDir.appendingPathComponent(ModelNames.CohereTranscribe.encoderV3LadderCompiledFile)
         var encoderLadder: [EncoderLadderFunction] = []
         if fm.fileExists(atPath: ladderURL.path) {
             encoderLadder = await loadEncoderLadder(
@@ -745,16 +770,18 @@ public actor CoherePipeline {
             encoderLadder: encoderLadder)
     }
 
-    /// Load every `enc_<ms>ms` function of the multifunction encoder at `url`
-    /// (the naming Phonon-2's ladder uses, #1019). A function is kept only if
-    /// it is shorter than the full encoder and has the outputs the loaded
-    /// pipeline reads, so a mismatched file costs speed, never correctness.
-    /// Empty before macOS 15 / iOS 18, which multifunction models need.
+    /// Load the `enc_<ms>ms` functions of the multifunction encoder at `url`
+    /// that are shorter than `fullEncoder`. The 35 s function is `fullEncoder`
+    /// itself, so it isn't loaded twice. A function is kept only if it has the
+    /// outputs the loaded pipeline reads, so a mismatched file costs speed,
+    /// never correctness. Empty before macOS 15 / iOS 18, which multifunction
+    /// models need.
     static func loadEncoderLadder(
         at url: URL, computeUnits: MLComputeUnits, fullEncoder: MLModel, needsAlignmentOutputs: Bool
     ) async -> [EncoderLadderFunction] {
         guard #available(macOS 15.0, iOS 18.0, tvOS 18.0, *) else {
-            pipelineLogger.info("\(url.lastPathComponent) needs macOS 15 / iOS 18; using the 35 s encoder only.")
+            pipelineLogger.info(
+                "\(url.lastPathComponent) needs macOS 15 / iOS 18 or later; using the 35 s encoder only.")
             return []
         }
         let names: [String]
@@ -768,7 +795,7 @@ public actor CoherePipeline {
         var outputs = ["hidden_states"]
         if needsAlignmentOutputs { outputs += ["word_timestamp_states", "word_boundary_states"] }
         var ladder: [EncoderLadderFunction] = []
-        for name in names {
+        for name in shorterFunctionNames(names, fullMelFrames: fullMelFrames) {
             guard let seconds = EncoderLadderFunction.seconds(fromFunctionName: name) else { continue }
             let config = MLModelConfiguration()
             config.computeUnits = computeUnits
@@ -792,6 +819,14 @@ public actor CoherePipeline {
             }
         }
         return ladder.sorted { $0.melFrames < $1.melFrames }
+    }
+
+    /// The `enc_<ms>ms` names in `names` shorter than `fullMelFrames` (10 ms per mel frame).
+    static func shorterFunctionNames(_ names: [String], fullMelFrames: Int) -> [String] {
+        names.filter { name in
+            guard let seconds = EncoderLadderFunction.seconds(fromFunctionName: name) else { return false }
+            return Int((seconds * 100).rounded()) < fullMelFrames
+        }
     }
 
     /// The shortest ladder function that holds `validFrames` mel frames, as an index into

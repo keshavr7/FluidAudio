@@ -243,10 +243,15 @@ final class CoherePipelineMaskTests: XCTestCase {
                 "cohere_encoder_v3.mlmodelc", "cohere_decoder_cache_external_v5_int8.mlmodelc",
                 "cohere_cross_kv.mlmodelc", "vocab.json", "cohere_alignment_head.mlmodelc", "alignment_tokenizer.json",
             ])
+        // Where multifunction models load, Nano downloads the encoder ladder in place of
+        // cohere_encoder_v3 (CohereEncoderLadderTests).
+        let nanoDownload =
+            ModelNames.CohereTranscribe.encoderLadderSupported
+            ? ModelNames.CohereTranscribe.requiredModelsNanoLadderWithWordTimestamps : nano
         for variant in [nil, "v1", "v2", "v3"] {
             XCTAssertEqual(
                 ModelNames.getRequiredModelNames(for: .cohereTranscribe2NanoCoreml, variant: variant),
-                nano, "variant \(variant ?? "nil")")
+                nanoDownload, "variant \(variant ?? "nil")")
             XCTAssertEqual(
                 ModelNames.getRequiredModelNames(for: .cohereTranscribe2Coreml, variant: variant),
                 timestamps, "variant \(variant ?? "nil")")
@@ -254,7 +259,7 @@ final class CoherePipelineMaskTests: XCTestCase {
         // "base" drops only the head and its tokenizer, so it keeps the #1242 encoder and the
         // default decoder rather than the `pow` exports (#1272).
         let wordTimestampFiles: Set<String> = ["cohere_alignment_head.mlmodelc", "alignment_tokenizer.json"]
-        for (repo, full) in [(Repo.cohereTranscribe2NanoCoreml, nano), (.cohereTranscribe2Coreml, timestamps)] {
+        for (repo, full) in [(Repo.cohereTranscribe2NanoCoreml, nanoDownload), (.cohereTranscribe2Coreml, timestamps)] {
             let base = ModelNames.getRequiredModelNames(for: repo, variant: "base")
             XCTAssertEqual(base, full.subtracting(wordTimestampFiles), "\(repo)")
             XCTAssertFalse(base.contains("cohere_encoder.mlmodelc"), "\(repo)")
